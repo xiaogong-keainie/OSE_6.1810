@@ -65,7 +65,9 @@ void            ramdiskrw(struct buf*);
 
 // kalloc.c
 void*           kalloc(void);
+void*           kspalloc(void);
 void            kfree(void *);
+void            kspfree(void *);
 void            kinit(void);
 
 // log.c
