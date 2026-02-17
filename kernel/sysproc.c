@@ -51,6 +51,7 @@ sys_sbrk(void)
 uint64
 sys_sleep(void)
 {
+  backtrace();
   int n;
   uint ticks0;
 
@@ -90,4 +91,27 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_sigalarm(void)
+{
+  int ticks;
+  uint64 handler;
+  argint(0, &ticks);
+  argaddr(1, &handler);
+  struct proc *p = myproc();
+
+  p->alarmInterval = ticks;
+  p->alarmHandler = handler;
+  printf("%d\n", p->alarmInterval);
+  printf("%ld\n", handler);
+  printf("%ld\n", p->alarmHandler);
+  return 0;
+}
+
+uint64
+sys_sigreturn(void) 
+{
+  return 0;
 }

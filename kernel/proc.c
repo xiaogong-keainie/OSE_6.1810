@@ -146,6 +146,11 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // alarm settings
+  p->alarmHandler = 0;
+  p->alarmInterval = 0;
+  p->remainTicks = 0;
+
   return p;
 }
 
