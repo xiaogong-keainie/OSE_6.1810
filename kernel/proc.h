@@ -106,5 +106,7 @@ struct proc {
   char name[16];               // Process name (debugging)
   int alarmInterval;           // Alarm interval (ticks)
   uint64 alarmHandler;         // Alarm callback
-  int remainTicks;             // ticks remained to alarm
+  int pastTicks;               // Past ticks since last alarm
+  struct trapframe savedTrapframe; // Saved trapframe to resume after alarm
+  int canAlarm;                // Avoid alarm during alarming
 };

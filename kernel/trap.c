@@ -78,16 +78,13 @@ usertrap(void)
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2) {
-    p->remainTicks++;
-    printf("p->remainTicks: %d\n", p->remainTicks);
-
-    if (p->remainTicks > p->alarmInterval) {
-      pagetable_t userpgt = p->pagetable;
-      pte_t *handlerpte = walk(userpgt, p->alarmHandler, 0);
-      uint64 handlerAddr = PTE2PA(*handlerpte);
-      printf("handler pa: %ld\n", handlerAddr);
-      ((void (*)(void))(handlerAddr))();
-      p->remainTicks -= p->alarmInterval;
+    if (p->canAlarm)
+      p->pastTicks++;
+    if (p->alarmInterval > 0 && p->pastTicks >= p->alarmInterval && p->canAlarm) {
+      p->canAlarm = 0;
+      copyTrapframe(p->trapframe, &(p->savedTrapframe));
+      p->trapframe->epc = p->alarmHandler;
+      p->pastTicks -= p->alarmInterval;
     }
 
     yield();

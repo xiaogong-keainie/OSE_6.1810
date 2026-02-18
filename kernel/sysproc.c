@@ -102,16 +102,26 @@ sys_sigalarm(void)
   argaddr(1, &handler);
   struct proc *p = myproc();
 
+  if (ticks == 0 && handler == 0) {
+    p->canAlarm = 0;
+    p->alarmInterval = 0;
+    p->alarmHandler = 0;
+    return 0;
+  }
+
   p->alarmInterval = ticks;
   p->alarmHandler = handler;
-  printf("%d\n", p->alarmInterval);
-  printf("%ld\n", handler);
-  printf("%ld\n", p->alarmHandler);
+  p->pastTicks = 0;
+  p->canAlarm = 1;
+  copyTrapframe(p->trapframe, &(p->savedTrapframe));
   return 0;
 }
 
 uint64
 sys_sigreturn(void) 
 {
-  return 0;
+  struct proc *p = myproc();
+  copyTrapframe(&(p->savedTrapframe), p->trapframe);
+  p->canAlarm = 1;
+  return p->trapframe->a0;
 }
