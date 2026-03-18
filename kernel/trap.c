@@ -6,10 +6,16 @@
 #include "proc.h"
 #include "defs.h"
 
+#define NPG (PHYSTOP - KERNBASE) / PGSIZE
+#define PGNUM(addr) ((uint64)addr - KERNBASE) / PGSIZE
+
 struct spinlock tickslock;
 uint ticks;
 
 extern char trampoline[], uservec[], userret[];
+
+extern uint8 ref_cnt[];
+extern struct spinlock ref_lock;
 
 // in kernelvec.S, calls kerneltrap().
 void kernelvec();
@@ -67,12 +73,54 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
+  } else if(r_scause() == 15) {
+    // interupt cause by store page fault
+    uint64 va = r_stval();
+    if(va >= MAXVA){
+      setkilled(p);
+      goto err;
+    }
+
+    pte_t *pte;
+    uint64 pa;
+    char *mem;
+    pte = walk(p->pagetable, va, 0);
+    if(pte == 0 || !(*pte & PTE_V) || !(*pte & PTE_U)){
+      setkilled(p);
+      goto err;
+    } else if (*pte & PTE_COW) {
+      if ((mem = kalloc()) == 0) {
+        printf("no enough memory\n");
+        setkilled(p);
+        goto err;
+      }
+
+      pa = PTE2PA(*pte);
+      // mappages(p->pagetable, PGROUNDUP(va), PGSIZE, (uint64)mem, (PTE_FLAGS(*pte) | PTE_W));
+      memmove(mem, (void *)pa, PGSIZE);
+      uint flags = (PTE_FLAGS(*pte) | PTE_W) & (~PTE_COW);
+      *pte = PA2PTE(mem) | flags;
+      sfence_vma();
+
+      acquire(&ref_lock);
+      ref_cnt[PGNUM(pa)]--;
+      if (ref_cnt[PGNUM(pa)] == 0) {
+        kfree((void *)pa);
+      }
+      release(&ref_lock);
+    } else {
+      printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+      printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+      setkilled(p);
+      goto err;
+    }
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
     setkilled(p);
   }
 
+err:
   if(killed(p))
     exit(-1);
 

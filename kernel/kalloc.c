@@ -9,6 +9,11 @@
 #include "riscv.h"
 #include "defs.h"
 
+#define NPG (PHYSTOP - KERNBASE) / PGSIZE
+#define PGNUM(addr) ((uint64)addr - KERNBASE) / PGSIZE
+uint8 ref_cnt[NPG];
+struct spinlock ref_lock;
+
 void freerange(void *pa_start, void *pa_end);
 
 extern char end[]; // first address after kernel.
@@ -27,7 +32,11 @@ void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&ref_lock, "ref");
   freerange(end, (void*)PHYSTOP);
+  for (int i = 0; i < NPG; i++) {
+    ref_cnt[i] = 0;
+  }
 }
 
 void
@@ -48,9 +57,14 @@ kfree(void *pa)
 {
   struct run *r;
 
-  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+  if(((uint64)pa % PGSIZE) != 0)
     panic("kfree");
-
+  if ((char*)pa < end || (uint64)pa >= PHYSTOP) {
+    printf("addr: %lx\n", (uint64)pa);
+    printf("end: %lx\n", (uint64)end);
+    printf("PHYSTOP: %lx\n", (uint64)PHYSTOP);
+    panic("kfree: out of range");
+  }
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
 
@@ -76,7 +90,11 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r) {
     memset((char*)r, 5, PGSIZE); // fill with junk
+    acquire(&ref_lock);
+    ref_cnt[PGNUM(r)] = 1;
+    release(&ref_lock);
+  }
   return (void*)r;
 }
