@@ -101,7 +101,26 @@ e1000_transmit(char *buf, int len)
   // the TX descriptor ring so that the e1000 sends it. Stash
   // a pointer so that it can be freed after send completes.
   //
+  acquire(&e1000_lock);
+  uint32 idx = regs[E1000_TDT];
+  struct tx_desc *desc = &tx_ring[idx];
+  if (!(desc->status & E1000_TXD_STAT_DD)) {
+    release(&e1000_lock);
+    return -1;
+  }
 
+  if (tx_bufs[idx]) {
+    kfree(tx_bufs[idx]);
+  }
+
+  desc->addr = (uint64)buf;
+  desc->length = len;
+  desc->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  desc->status = 0;
+
+  tx_bufs[idx] = buf;
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+  release(&e1000_lock);
   
   return 0;
 }
@@ -115,7 +134,35 @@ e1000_recv(void)
   // Check for packets that have arrived from the e1000
   // Create and deliver a buf for each packet (using net_rx()).
   //
+  acquire(&e1000_lock);
+  for(;;) {
+    uint32 idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+    struct rx_desc *desc = &rx_ring[idx];
+    if (!(rx_ring[idx].status & E1000_RXD_STAT_DD)) {
+      break;
+    }
 
+    int len = rx_ring[idx].length;
+    char *buf = rx_bufs[idx];
+
+    // 收包时可能会发包, 此时不释放锁的话会造成死锁.
+    release(&e1000_lock);
+    net_rx(buf, len);
+    acquire(&e1000_lock);
+
+    // net_rx will realese buf, so realloc it
+    char *new_buf = kalloc();
+    if (!new_buf) {
+      panic("e1000: out of memory");
+    }
+
+    desc->addr = (uint64)new_buf;
+    desc->status = 0;
+    rx_bufs[idx] = new_buf;
+
+    regs[E1000_RDT] = idx;
+  }
+  release(&e1000_lock);
 }
 
 void
