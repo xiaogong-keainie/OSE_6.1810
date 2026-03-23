@@ -19,10 +19,46 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+#define MAX_BIND_PORTS 16
+#define MAX_QUEUE_SIZE 16
+
+struct packet {
+  uint32 src_ip;
+  uint16 src_port;
+  uint16 dst_port;
+  char* data;
+  int len;
+  struct packet *next;
+};
+
+struct port_queue {
+  struct spinlock lock;
+  struct packet *head;
+  struct packet *tail;
+  struct proc *waiting;
+  int bound;
+  int count;
+  uint16 dst_port;
+};
+
+static struct port_queue ports[MAX_BIND_PORTS];
+static struct spinlock ports_lock;
+
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+  initlock(&ports_lock, "ports_lock");
+
+  for(int i = 0; i < MAX_BIND_PORTS; i++) {
+    initlock(&ports[i].lock, "port_queue");
+    ports[i].bound = 0;
+    ports[i].dst_port = 0;
+    ports[i].head = 0;
+    ports[i].tail = 0;
+    ports[i].count = 0;
+    ports[i].waiting = 0;
+    }
 }
 
 
@@ -37,7 +73,45 @@ sys_bind(void)
   //
   // Your code here.
   //
+  int port;
+  argint(0, &port);
+  if (port < 0 || port > 65535) {
+    return -1;
+  }
 
+  acquire(&ports_lock);
+
+  // avoid rebind
+  for(int i = 0; i < MAX_BIND_PORTS; i++) {
+    if(ports[i].bound && ports[i].dst_port == port) {
+      release(&ports_lock);
+      return -1;  // already binded
+    }
+  }
+
+  int slot = -1;
+  for(int i = 0; i < MAX_BIND_PORTS; i++) {
+    if(!ports[i].bound) {
+      slot = i;
+      break;
+    }
+  }
+  
+  if(slot == -1) {
+    release(&ports_lock);
+    return -1;  // no free slot
+  }
+  
+  acquire(&ports[slot].lock);
+  ports[slot].bound = 1;
+  ports[slot].dst_port = port;
+  ports[slot].head = 0;
+  ports[slot].tail = 0;
+  ports[slot].count = 0;
+  ports[slot].waiting = 0;
+  release(&ports[slot].lock);
+  
+  release(&ports_lock);
   return -1;
 }
 
@@ -52,7 +126,50 @@ sys_unbind(void)
   //
   // Optional: Your code here.
   //
-
+  int port;
+  argint(0, &port);
+  acquire(&ports_lock);
+  
+  int slot = -1;
+  for(int i = 0; i < MAX_BIND_PORTS; i++) {
+    if(ports[i].bound && ports[i].dst_port == port) {
+      slot = i;
+      break;
+    }
+  }
+  
+  if(slot == -1) {
+    release(&ports_lock);
+    return -1;  
+  }
+  
+  acquire(&ports[slot].lock);
+  
+  // 释放队列中的所有数据包
+  struct packet *pkt = ports[slot].head;
+  while(pkt) {
+    struct packet *next = pkt->next;
+    kfree(pkt->data);
+    kfree(pkt);
+    pkt = next;
+  }
+  
+  // 唤醒等待的进程（如果有）
+  if(ports[slot].waiting) {
+    wakeup(&ports[slot]);
+    ports[slot].waiting = 0;
+  }
+  
+  // 重置端口队列
+  ports[slot].bound = 0;
+  ports[slot].dst_port = 0;
+  ports[slot].head = 0;
+  ports[slot].tail = 0;
+  ports[slot].count = 0;
+  
+  release(&ports[slot].lock);
+  release(&ports_lock);
+  
   return 0;
 }
 
@@ -77,7 +194,75 @@ sys_recv(void)
   //
   // Your code here.
   //
-  return -1;
+  struct proc *p = myproc();
+  int dport;
+  uint64 src_addr, sport_addr, buf_addr;
+  int maxlen;
+  argint(0, &dport);
+  argaddr(1, &src_addr);
+  argaddr(2, &sport_addr);
+  argaddr(3, &buf_addr);
+  argint(4, &maxlen);
+
+  if(maxlen < 0)
+    return -1;
+  
+  acquire(&ports_lock);
+  struct port_queue *pq = 0;
+  for(int i = 0; i < MAX_BIND_PORTS; i++) {
+    if(ports[i].bound && ports[i].dst_port == dport) {
+      pq = &ports[i];
+      break;
+    }
+  }
+
+  if(!pq) {
+    release(&ports_lock);
+    return -1;  
+  }
+
+  acquire(&pq->lock);
+  release(&ports_lock);
+    
+  while(pq->count == 0) {
+    pq->waiting = p;
+    sleep(pq, &pq->lock);
+    pq->waiting = 0;
+  }
+
+  struct packet *packet = pq->head;
+  pq->head = packet->next;
+  if (!pq->head) {
+    pq->tail = 0;
+  }
+  pq->count--;
+
+  release(&pq->lock);
+
+  if(copyout(p->pagetable, src_addr, (char *)&packet->src_ip, sizeof(uint32)) < 0) {
+    kfree(packet->data);
+    kfree(packet);
+    return -1;
+  }
+  if(copyout(p->pagetable, sport_addr, (char *)&packet->src_port, sizeof(uint16)) < 0) {
+    kfree(packet->data);
+    kfree(packet);
+    return -1;
+  }
+  int copy_len = packet->len;
+  if(copy_len > maxlen)
+    copy_len = maxlen;
+  
+  if(copyout(p->pagetable, buf_addr, packet->data, copy_len) < 0) {
+    kfree(packet->data);
+    kfree(packet);
+    return -1;
+  }
+  
+  kfree(packet->data);
+  kfree(packet);
+  
+  return copy_len;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -191,7 +376,93 @@ ip_rx(char *buf, int len)
   //
   // Your code here.
   //
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+    
+  if((ip->ip_vhl >> 4) != 4)
+    goto drop;
+    
+  uint32 dst_ip = ntohl(ip->ip_dst);
+  if(dst_ip != local_ip)
+      goto drop;
+    
+  if(ip->ip_p != IPPROTO_UDP)
+    goto drop;
+    
+  struct udp *udp = (struct udp *)(ip + 1);
+  uint16 dport = ntohs(udp->dport);
+  uint16 sport = ntohs(udp->sport);
+    
+  uint16 udp_len = ntohs(udp->ulen);
+  if(udp_len < sizeof(struct udp))
+    goto drop;
+    
+  int payload_len = udp_len - sizeof(struct udp);
+  char *payload = (char *)(udp + 1);
+    
+  acquire(&ports_lock);
+  struct port_queue *pq = 0;
+  for(int i = 0; i < MAX_BIND_PORTS; i++) {
+    if(ports[i].bound && ports[i].dst_port == dport) {
+      pq = &ports[i];
+      break;
+    }
+  }
+    
+  if(!pq) {
+      release(&ports_lock);
+      goto drop;
+  }
   
+  acquire(&pq->lock);
+  release(&ports_lock);
+  
+  if(pq->count >= MAX_QUEUE_SIZE) {
+      release(&pq->lock);
+      goto drop;
+  }
+  
+  struct packet *p = kalloc();
+  if(!p) {
+    release(&pq->lock);
+    goto drop;
+  }
+  
+  p->data = kalloc();
+  if(!p->data) {
+    kfree(p);
+    release(&pq->lock);
+    goto drop;
+  }
+  
+  p->src_ip = ntohl(ip->ip_src);
+  p->src_port = sport;
+  p->len = payload_len;
+  p->next = 0;
+  
+  memmove(p->data, payload, payload_len);
+  
+  if(pq->tail) {
+    pq->tail->next = p;
+    pq->tail = p;
+  } else {
+    pq->head = p;
+    pq->tail = p;
+  }
+  pq->count++;
+  
+  if(pq->waiting) {
+    wakeup(pq);
+    pq->waiting = 0;
+  }
+  
+  release(&pq->lock);
+  
+  kfree(buf);
+  return;
+    
+drop:
+  kfree(buf);
 }
 
 //
